@@ -29,10 +29,15 @@ jobs:
         run: pip install -r requirements.txt
 
       - name: Run link audit
+        # The inputs reach the shell as environment variables, never pasted into the script text:
+        # a URL holding a quote or $( ) can then not run as a command on the runner.
+        env:
+          AUDIT_URL: ${{ inputs.url }}
+          AUDIT_MAX_PAGES: ${{ inputs.max_pages }}
         run: |
           python crawl_site.py \
-            --url "${{ inputs.url }}" \
-            --max-pages "${{ inputs.max_pages }}" \
+            --url "$AUDIT_URL" \
+            --max-pages "$AUDIT_MAX_PAGES" \
             --out "link_audit.xlsx"
 
       - name: Upload report

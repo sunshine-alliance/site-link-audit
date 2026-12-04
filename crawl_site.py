@@ -17,6 +17,7 @@ No external API. Pure requests + BeautifulSoup + openpyxl.
 Designed to run on GitHub Actions (which has the web access needed to crawl).
 """
 
+import re
 import sys
 import time
 import argparse
@@ -71,6 +72,7 @@ status_cache = {}     # url -> dict(code, reason, ok, final_url)
 link_records = []     # list of dicts, one per discovered link occurrence
 pages_crawled = []    # list of dicts, one per internal page visited
 queued_pages = set()  # internal page urls already queued or crawled
+crawl_state = {}      # not_crawled: pages still in the queue when the cap stopped the crawl
 
 
 def reg_host(netloc):
@@ -157,6 +159,7 @@ def crawl(seed, max_pages):
 
     to_crawl = deque([seed])
     queued_pages.add(seed)
+    not_crawled = set()
 
     while to_crawl and len(pages_crawled) < max_pages:
         page = to_crawl.popleft()
@@ -165,10 +168,19 @@ def crawl(seed, max_pages):
         # status AND the HTML to parse for more links. (A prior check_url(page)
         # HEAD here was redundant - it was always overwritten by this GET.)
         html, content_type = None, ""
+        # Relative links must be resolved against the address the HTML really came
+        # from. After a redirect (/about -> /about-us/) that is r.url, not `page`:
+        # resolving against the old address invents URLs that do not exist and
+        # reports them as broken.
+        base_url = page
         try:
             r = session.get(page, allow_redirects=True, timeout=TIMEOUT)
             content_type = r.headers.get("Content-Type", "")
-            if r.status_code < 400 and "html" in content_type.lower():
+            base_url = r.url or page
+            left_site = reg_host(urlparse(base_url).netloc) != base_host
+            # A page that redirects to ANOTHER site is recorded but not parsed: its
+            # links belong to that site, not to ours.
+            if r.status_code < 400 and "html" in content_type.lower() and not left_site:
                 html = r.text
             page_status = {
                 "code": r.status_code,
@@ -208,7 +220,7 @@ def crawl(seed, max_pages):
             if any(raw.lower().startswith(s) for s in SKIP_SCHEMES):
                 continue
 
-            target = normalize(urljoin(page, raw))
+            target = normalize(urljoin(base_url, raw))
             if not target.lower().startswith(("http://", "https://")):
                 continue
 
@@ -231,13 +243,18 @@ def crawl(seed, max_pages):
                 "final_url": st["final_url"] if st["final_url"] != target else "",
             })
 
-            if (ltype == "internal-page" and target not in queued_pages
-                    and len(queued_pages) < max_pages):
-                queued_pages.add(target)
-                to_crawl.append(target)
+            if ltype == "internal-page" and target not in queued_pages:
+                if len(queued_pages) < max_pages:
+                    queued_pages.add(target)
+                    to_crawl.append(target)
+                else:
+                    not_crawled.add(target)      # found, but the cap is reached
 
         time.sleep(DELAY)
 
+    # Pages found but never visited because the cap was reached. The report says so:
+    # a capped crawl looks exactly like a complete one otherwise.
+    crawl_state["not_crawled"] = len(not_crawled | set(to_crawl))
     return base_host
 
 
@@ -246,6 +263,22 @@ def crawl(seed, max_pages):
 # --------------------------------------------------------------------------
 THIN = Side(style="thin", color="D0D0D0")
 BORDER = Border(left=THIN, right=THIN, top=THIN, bottom=THIN)
+
+# Characters Excel cannot store (openpyxl raises IllegalCharacterError on them).
+# One stray vertical tab in an alt text or link text - common in text pasted from
+# Word - used to kill the report after the whole crawl had finished.
+_ILLEGAL_XLSX = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+
+
+def put(ws, row, column, value):
+    """Write one cell with text that comes from the web: illegal characters are
+    dropped, and text starting with "=" stays text instead of becoming a formula."""
+    if isinstance(value, str):
+        value = _ILLEGAL_XLSX.sub("", value)
+    cell = ws.cell(row=row, column=column, value=value)
+    if isinstance(value, str) and value.startswith("="):
+        cell.data_type = "s"
+    return cell
 
 
 def style_header(ws, ncols, row=1):
@@ -298,6 +331,7 @@ def write_report(out_path, seed, base_host, max_pages):
         ("Site crawled", seed),
         ("Scan date (UTC)", datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M")),
         ("Max pages setting", str(max_pages)),
+        ("Pages found but NOT crawled (cap reached)", crawl_state.get("not_crawled", 0)),
         ("", ""),
         ("Pages crawled", n_pages),
         ("Pages returning an error", n_pages_broken),
@@ -318,8 +352,11 @@ def write_report(out_path, seed, base_host, max_pages):
             name="Arial", bold=label.startswith("BROKEN") or label in (
                 "Pages crawled", "Site crawled"), size=10,
             color=CRIMSON if label.startswith("BROKEN") and val else NAVY)
-        vcell = ws.cell(row=rr, column=2, value=val)
+        vcell = put(ws, rr, 2, val)
         vcell.font = Font(name="Arial", size=10)
+        if label.startswith("Pages found but NOT crawled") and val:
+            vcell.value = "%d - the crawl is INCOMPLETE, raise max_pages and run again" % val
+            vcell.font = Font(name="Arial", bold=True, size=10, color=CRIMSON)
         if label.startswith("BROKEN") and isinstance(val, int) and val > 0:
             vcell.font = Font(name="Arial", bold=True, size=10, color=CRIMSON)
     autosize(ws, [46, 70])
@@ -340,7 +377,7 @@ def write_report(out_path, seed, base_host, max_pages):
                     r["code"] if r["code"] is not None else "ERR",
                     r["reason"], r["final_url"]]
             for c, v in enumerate(vals, 1):
-                cell = ws.cell(row=i, column=c, value=v)
+                cell = put(ws, i, c, v)
                 cell.font = Font(name="Arial", size=9)
                 cell.alignment = Alignment(vertical="top", wrap_text=(c in (1, 2, 6)))
                 cell.fill = PatternFill("solid", fgColor=LIGHT_RED)
@@ -374,7 +411,7 @@ def write_report(out_path, seed, base_host, max_pages):
             vals = [tgt, r["source"], n,
                     r["code"] if r["code"] is not None else "ERR", r["reason"]]
             for c, v in enumerate(vals, 1):
-                cell = ws.cell(row=i, column=c, value=v)
+                cell = put(ws, i, c, v)
                 cell.font = Font(name="Arial", size=9)
                 cell.alignment = Alignment(vertical="top", wrap_text=(c in (1, 2, 5)))
                 cell.fill = PatternFill("solid", fgColor="FFF3CD")  # light amber
@@ -399,7 +436,7 @@ def write_report(out_path, seed, base_host, max_pages):
                 r["code"] if r["code"] is not None else "ERR",
                 ok_txt, r["reason"], r["final_url"]]
         for c, v in enumerate(vals, 1):
-            cell = ws.cell(row=i, column=c, value=v)
+            cell = put(ws, i, c, v)
             cell.font = Font(name="Arial", size=9)
             cell.alignment = Alignment(vertical="top", wrap_text=(c in (1, 2)))
             cell.border = BORDER
@@ -423,7 +460,7 @@ def write_report(out_path, seed, base_host, max_pages):
         vals = [p["url"], p["code"] if p["code"] is not None else "ERR",
                 "yes" if p["ok"] else "NO", p["reason"], p["content_type"]]
         for c, v in enumerate(vals, 1):
-            cell = ws.cell(row=i, column=c, value=v)
+            cell = put(ws, i, c, v)
             cell.font = Font(name="Arial", size=9)
             cell.alignment = Alignment(vertical="top", wrap_text=(c == 1))
             cell.border = BORDER
@@ -468,6 +505,9 @@ def main():
     print("  internal resources :", summary["b_resource"])
     print("  external links     :", summary["b_external"])
     print("Blocked (anti-bot)   :", summary["blocked_unique"])
+    if crawl_state.get("not_crawled"):
+        print("INCOMPLETE           : %d page(s) found but not crawled - the max-pages cap (%d) was reached"
+              % (crawl_state["not_crawled"], args.max_pages))
     print("Report written       :", args.out)
     print("-" * 64)
 

@@ -36,7 +36,10 @@ requirements.txt                        requests, beautifulsoup4, lxml, openpyxl
 .gitignore                              __pycache__, *.pyc, *.xlsx, .venv, .pytest_cache
 ```
 
-The local folder also holds a git-ignored `.venv\` and `__pycache__\`. There are no tests.
+The local folder also holds a git-ignored `.venv\` and `__pycache__\`.
+
+Tests (added 2026-12-05): `tests/test_crawl_site.py` runs the crawler against a fake website, no network.
+Run `python -m pytest -q` (needs `pip install -r requirements.txt pytest`).
 
 ## Commands
 
